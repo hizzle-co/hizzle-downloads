@@ -109,8 +109,8 @@ namespace {
 			$download->allowed = $allowed;
 			$results = $versions->get_versions( array( 'downloads' => '7,owner/plugin,plugin' ) );
 			foreach ( $results as $info ) {
-				check( ! array_key_exists( 'path', $info['metadata'] ), 'Version info never discloses storage paths' );
-				check( 7 === $info['metadata']['id'] && '1.2.3' === $info['version'], 'Version metadata remains available' );
+				check( ! array_key_exists( 'metadata', $info ), 'Public version info does not include Worker metadata' );
+				check( '1.2.3' === $info['version'], 'Public version data remains available' );
 				check( $allowed ? false !== strpos( $info['download_link'], 'hizzle_download_file=7' ) : '' === $info['download_link'], 'Version link respects permissions' );
 			}
 		}

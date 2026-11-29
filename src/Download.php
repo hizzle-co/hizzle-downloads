@@ -496,10 +496,6 @@ class Download extends Record {
 						'changelog' => $this->get_meta( 'changelog', '' ),
 					)
 				),
-				'metadata'       => array(
-					'id'                    => $this->get_id(),
-					'has_conditional_logic' => $this->has_conditional_logic(),
-				),
 			),
 			$this
 		);
