@@ -26,9 +26,12 @@ class S3_Syncer {
 	 */
 	public static function init() {
 
-		// Listen to download created and updated hooks.
-		add_action( 'hizzle_download_download_created', __CLASS__ . '::sync_download' );
-		add_action( 'hizzle_download_download_updated', __CLASS__ . '::sync_download' );
+		// Queue persisted IDs so delayed uploads cannot resurrect deleted files or stale paths.
+		add_action( 'hizzle_download_download_after_save', __CLASS__ . '::sync_download' );
+		add_action( 'hizzle_download_download_deleted', __CLASS__ . '::delete_download' );
+		add_action( 'hizzle_downloads_sync_download', __CLASS__ . '::sync_download_by_id', 10, 2 );
+		add_action( 'hizzle_downloads_delete_synced_object', __CLASS__ . '::delete_synced_object', 10, 2 );
+		add_action( 'noptin_daily_maintenance', __CLASS__ . '::sync_all_downloads' );
 
 		// Register the upload to S3 action.
 		add_action( 'hizzle_downloads_upload_to_s3', __CLASS__ . '::upload_to_s3', 10, 4 );
@@ -40,39 +43,103 @@ class S3_Syncer {
 	 * @param Download $download The download object.
 	 */
 	public static function sync_download( $download ) {
+		if ( function_exists( 'schedule_noptin_background_action' ) ) {
+			schedule_noptin_background_action( time() + 30, 'hizzle_downloads_sync_download', $download->get_id() );
+		} else {
+			self::sync_download_by_id( $download->get_id() );
+		}
+	}
 
-		// Remove the base directory from the file path.
-		$new_file_name = self::s3_key( $download );
-
-		if ( empty( $new_file_name ) ) {
+	/**
+	 * Loads the current record before uploading, removing unavailable local files instead.
+	 *
+	 * @param int $id Download ID.
+	 * @param int $attempt Retry attempt.
+	 * @return array|\WP_Error|null Storage result, or null when no local file is associated.
+	 */
+	public static function sync_download_by_id( $id, $attempt = 0 ) {
+		$download = hizzle_get_download( $id );
+		if ( is_wp_error( $download ) || ! $download || ! $download->exists() ) {
 			return;
 		}
 
-		$parsed    = $download->parse_file_path();
-		$file_path = $parsed['file_path'];
-
-		// Get the hostname.
-		$host_name = wp_parse_url( home_url(), PHP_URL_HOST );
-
-		// Validate hostname.
-		if ( empty( $host_name ) ) {
-			return hizzle_downloads()->logger->error( 'Failed to parse hostname from home_url()', 'hizzle_downloads' );
+		$relative_key = self::s3_key( $download, false );
+		if ( ! $relative_key ) {
+			return;
 		}
+		$host = wp_parse_url( home_url(), PHP_URL_HOST );
+		if ( ! $host ) {
+			return new \WP_Error( 's3_invalid_host', 'The download site hostname is unavailable.' );
+		}
+		$key    = wp_normalize_path( $host . '/' . $relative_key );
+		$parsed = $download->parse_file_path();
+		$result = ! $download->is_downloadable() || ! is_readable( $parsed['file_path'] )
+			? self::delete_from_s3( $key )
+			: self::upload_to_s3( $parsed['file_path'], $key, $download->get_downloaded_file_name() );
 
-		// Prepare the S3 key.
-		$s3_key = wp_normalize_path( $host_name . '/' . $new_file_name );
+		if ( is_wp_error( $result ) ) {
+			hizzle_downloads()->logger->error( 'S3 sync failed for download ' . (int) $id, 'hizzle_downloads' );
+			if ( $attempt < 3 && function_exists( 'schedule_noptin_background_action' ) ) {
+				schedule_noptin_background_action( time() + 5 * MINUTE_IN_SECONDS, 'hizzle_downloads_sync_download', $id, $attempt + 1 );
+			}
+		}
+		return $result;
+	}
 
-		// Upload to S3.
-		if ( function_exists( 'schedule_noptin_background_action' ) ) {
-			schedule_noptin_background_action(
-				time() + 30,
-				'hizzle_downloads_upload_to_s3',
-				$file_path,
-				$s3_key,
-				$download->get_downloaded_file_name()
+	/**
+	 * Deletes the same object key used by uploads, even if its local file is already gone.
+	 *
+	 * @param Download $download Deleted record before its identity is reset.
+	 * @return array|\WP_Error|null Storage result, or null for remote/unmapped files.
+	 */
+	public static function delete_download( $download ) {
+		$key  = self::s3_key( $download, false );
+		$host = wp_parse_url( home_url(), PHP_URL_HOST );
+		if ( ! $key || ! $host ) {
+			return;
+		}
+		return self::delete_synced_object( wp_normalize_path( $host . '/' . $key ) );
+	}
+
+	/**
+	 * Retries removal using the captured key after the database record has been deleted.
+	 *
+	 * @param string $key Full bucket key previously used by the download.
+	 * @param int $attempt Retry attempt.
+	 * @return array|\WP_Error Storage result.
+	 */
+	public static function delete_synced_object( $key, $attempt = 0 ) {
+		$result = self::delete_from_s3( $key );
+		if ( is_wp_error( $result ) ) {
+			hizzle_downloads()->logger->error( 'S3 download deletion failed.', 'hizzle_downloads' );
+			if ( $attempt < 3 && function_exists( 'schedule_noptin_background_action' ) ) {
+				schedule_noptin_background_action( time() + 5 * MINUTE_IN_SECONDS, 'hizzle_downloads_delete_synced_object', $key, $attempt + 1 );
+			}
+		}
+		return $result;
+	}
+
+	/** Refreshes existing local objects in pages without duplicating the version-info sync. */
+	public static function sync_all_downloads() {
+		for ( $page = 1; ; ++$page ) {
+			$downloads = hizzle_downloads_query(
+				'files',
+				array(
+					'per_page' => 100,
+					'page'     => $page,
+					'orderby'  => 'id',
+					'order'    => 'ASC',
+				)
 			);
-		} else {
-			do_action( 'hizzle_downloads_upload_to_s3', $file_path, $s3_key, $download->get_downloaded_file_name() );
+			if ( ! is_array( $downloads ) ) {
+				return;
+			}
+			foreach ( $downloads as $download ) {
+				self::sync_download( $download );
+			}
+			if ( count( $downloads ) < 100 ) {
+				return;
+			}
 		}
 	}
 
@@ -80,8 +147,10 @@ class S3_Syncer {
 	 * Fetches a file's S3 key.
 	 *
 	 * @param Download $download The download object.
+	 * @param bool $require_file Whether the local file must still exist (false for deletion).
+	 * @return string Upload-directory-relative object key, or an empty string.
 	 */
-	public static function s3_key( $download ) {
+	public static function s3_key( $download, $require_file = true ) {
 
 		// Ensure we have a Download object.
 		if ( ! $download instanceof Download ) {
@@ -99,7 +168,7 @@ class S3_Syncer {
 		$file_path = $parsed['file_path'];
 
 		// Ensure the file exists.
-		if ( ! file_exists( $file_path ) ) {
+		if ( $require_file && ! file_exists( $file_path ) ) {
 			return '';
 		}
 
@@ -140,7 +209,7 @@ class S3_Syncer {
 	}
 
 	/**
-	 * Signs file and metadata together so policy cannot be substituted in transit.
+	 * Signs storage requests, including any supplied custom object metadata.
 	 *
 	 * @param string $method PUT or DELETE.
 	 * @param string $bucket_path Object key.
