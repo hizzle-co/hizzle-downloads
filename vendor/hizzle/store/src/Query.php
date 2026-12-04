@@ -248,13 +248,13 @@ class Query {
 		$aggregate = ! empty( $qv['aggregate'] );
 
 		// Prepare the query FROM.
-		$this->query_from    = "FROM $table";
+		$this->query_from    = $wpdb->prepare( 'FROM %i', $table );
 		$this->query_orderby = '';
 		$this->query_groupby = '';
 
 		// Prepare joins.
 		if ( $collection->is_cpt() ) {
-			$this->query_join .= " INNER JOIN {$wpdb->posts} ON $table.id = {$wpdb->posts}.ID";
+			$this->query_join .= $wpdb->prepare( ' INNER JOIN %i ON %i.%i = %i.%i', $wpdb->posts, $table, 'id', $wpdb->posts, 'ID' );
 		}
 
 		// Prepare query fields.
@@ -301,6 +301,7 @@ class Query {
 	 * @global \wpdb $wpdb WordPress database abstraction object.
 	 */
 	protected function prepare_collection_joins( $qv ) {
+		global $wpdb;
 
 		$collection = $this->get_collection();
 
@@ -335,7 +336,7 @@ class Query {
 			}
 
 			// Build the join clause.
-			$this->query_join .= " $join_type JOIN $related_table AS " . esc_sql( $requested_join );
+			$this->query_join .= " $join_type" . $wpdb->prepare( ' JOIN %i AS %i', $related_table, $requested_join );
 			$this->query_join .= " ON $local_key = $foreign_key";
 		}
 	}
@@ -368,6 +369,26 @@ class Query {
 	}
 
 	/**
+	 * Validate and quote an aggregate result identifier.
+	 *
+	 * SQL string escaping does not protect identifiers or unquoted aliases.
+	 * Quote the complete alias with %i; dots and punctuation are literal name characters, not SQL.
+	 *
+	 * @param string $identifier Result column name.
+	 * @return string Quoted SQL identifier.
+	 * @throws Store_Exception When the result name is empty, contains NUL, or is not a string.
+	 */
+	protected function prepare_aggregate_identifier( $identifier ) {
+		global $wpdb;
+
+		if ( ! is_string( $identifier ) || '' === $identifier || false !== strpos( $identifier, "\0" ) ) {
+			throw new Store_Exception( 'query_invalid_alias', 'Invalid aggregate result alias.' );
+		}
+
+		return $wpdb->prepare( '%i', $identifier );
+	}
+
+	/**
 	 * Aggregates field data clauses.
 	 *
 	 * @since 1.0.0
@@ -386,7 +407,7 @@ class Query {
 
 			// Handle CASE expressions
 			if ( is_array( $aggregate ) && isset( $aggregate['case'] ) ) {
-				$case_field = $this->prefix_field( esc_sql( $aggregate['case']['field'] ) );
+				$case_field = $this->prefix_field( $aggregate['case']['field'] );
 				if ( empty( $case_field ) ) {
 					throw new Store_Exception( 'query_invalid_field', 'Invalid case field.' );
 				}
@@ -420,19 +441,18 @@ class Query {
 					$case_sql = "($case_sql $math_op)";
 				}
 
-				$this->query_fields[] = "$case_sql AS " . esc_sql( $field );
+				$this->query_fields[] = "$case_sql AS " . $this->prepare_aggregate_identifier( $field );
 				continue;
 			}
 
 			// Ensure the field is supported.
-			$field       = esc_sql( $field );
 			$table_field = $this->prefix_field( $field );
 
 			if ( empty( $table_field ) ) {
 				throw new Store_Exception( 'query_invalid_field', 'Invalid aggregate field.' );
 			}
 
-			// We cannot use the $field variable directly since it may contain dots which are not allowed in SQL aliases.
+			// Preserve the existing underscore-separated default result names for joined fields.
 			$field = str_replace( '.', '_', $field );
 
 			foreach ( array_filter( $aggregate ) as $function ) {
@@ -443,7 +463,7 @@ class Query {
 						throw new Store_Exception( 'query_invalid_function', 'Invalid aggregate function configuration.' );
 					}
 
-					$as          = isset( $function['as'] ) ? esc_sql( $function['as'] ) : strtolower( $function['function'] ) . '_' . $field;
+					$as          = isset( $function['as'] ) ? $function['as'] : strtolower( $function['function'] ) . '_' . $field;
 					$query_field = isset( $function['expression'] ) ? $this->prepare_math_expression( $function['expression'], $field ) : $table_field;
 					$distinct    = ! empty( $function['distinct'] );
 					$function    = $function['function'];
@@ -457,6 +477,8 @@ class Query {
 				if ( ! in_array( $function_upper, array( 'AVG', 'COUNT', 'MAX', 'MIN', 'SUM' ), true ) ) {
 					throw new Store_Exception( 'query_invalid_function', 'Invalid aggregate function.' );
 				}
+
+				$as = $this->prepare_aggregate_identifier( $as );
 
 				if ( $distinct ) {
 					$this->query_fields[] = "$function_upper(DISTINCT $query_field) AS $as";
@@ -479,7 +501,6 @@ class Query {
 				}
 
 				// Ensure the field is supported.
-				$field       = esc_sql( $field );
 				$table_field = $this->prefix_field( $field );
 				if ( empty( $table_field ) ) {
 					throw new Store_Exception(
@@ -488,8 +509,8 @@ class Query {
 					);
 				}
 
-				// We cannot use the $field variable directly since it may contain dots which are not allowed in SQL aliases.
-				$field = esc_sql( str_replace( '.', '_', $field ) );
+				// Preserve the existing underscore-separated default result names for joined fields.
+				$field = str_replace( '.', '_', $field );
 
 				// Handle casting and timezone conversion
 				if ( $cast ) {
@@ -526,14 +547,16 @@ class Query {
 							$table_field = "WEEKDAY($local_time_table_field)";
 							break;
 						default:
-							// If an unsupported cast is provided, just use the field as is
-							$field = esc_sql( $cast );
+							// Non-date map values are custom result aliases, not SQL.
+							$field = $cast;
 							break;
 					}
 				}
 
-				$this->query_groupby .= ', `' . $field . '`';
-				$this->query_fields[] = $table_field . ' AS `' . $field . '`';
+				$field = $this->prepare_aggregate_identifier( $field );
+
+				$this->query_groupby .= ', ' . $field;
+				$this->query_fields[] = $table_field . ' AS ' . $field;
 			}
 
 			$this->query_groupby = 'GROUP BY ' . ltrim( $this->query_groupby, ',' );
@@ -544,7 +567,7 @@ class Query {
 			foreach ( wp_parse_list( $qv['extra_fields'] ) as $field ) {
 
 				// Ensure the field is supported.
-				$table_field = $this->prefix_field( esc_sql( $field ) );
+				$table_field = $this->prefix_field( $field );
 				if ( empty( $table_field ) ) {
 					throw new Store_Exception( 'query_invalid_field', 'Invalid extra field.' );
 				}
@@ -556,7 +579,7 @@ class Query {
 
 				// Bypass MySQL ONLY_FULL_GROUP_BY mode by selecting any value for non-aggregated fields that are not in the GROUP BY clause.
 				// ANY_VALUE is not supported in all MySQL versions, so we use MIN.
-				$this->query_fields[] = sprintf( 'MIN(%s) as `%s`', $table_field, esc_sql( str_replace( '.', '_', $field ) ) );
+				$this->query_fields[] = sprintf( 'MIN(%s) as %s', $table_field, $this->prepare_aggregate_identifier( str_replace( '.', '_', $field ) ) );
 			}
 		}
 
@@ -579,7 +602,7 @@ class Query {
 			return esc_sql( (float) $then );
 		}
 
-		$field = $this->prefix_field( esc_sql( $then['field'] ) );
+		$field = $this->prefix_field( $then['field'] );
 		if ( empty( $field ) ) {
 			throw new Store_Exception( 'query_invalid_field', 'Invalid field in CASE expression.' );
 		}
@@ -675,7 +698,7 @@ class Query {
 
 			// Field references
 			if ( preg_match( '/^[a-zA-Z_][a-zA-Z0-9_]*$/', $match ) ) {
-				$prefixed_field = $this->prefix_field( esc_sql( $match ) );
+				$prefixed_field = $this->prefix_field( $match );
 
 				if ( empty( $prefixed_field ) ) {
 					throw new Store_Exception( 'query_invalid_field', 'Invalid field in math expression: ' . esc_html( $match ) );
@@ -701,21 +724,24 @@ class Query {
 	 * @global \wpdb $wpdb WordPress database abstraction object.
 	 */
 	protected function prepare_fields( $qv, $table ) {
+		global $wpdb;
+
+		$table_id = $wpdb->prepare( '%i.%i', $table, 'id' );
 
 		if ( ! empty( $qv['count_only'] ) ) {
-			$this->query_fields = "DISTINCT COUNT($table.id)";
+			$this->query_fields = "DISTINCT COUNT($table_id)";
 			return;
 		}
 
 		// Check if we need to count the total number of items.
 		if ( ! empty( $qv['count_total'] ) ) {
-			$this->count_field = "DISTINCT COUNT($table.id)";
+			$this->count_field = "DISTINCT COUNT($table_id)";
 		}
 
 		if ( is_array( $qv['fields'] ) ) {
 			$query_fields = array();
 			foreach ( $qv['fields'] as $field ) {
-				$table_field = $this->prefix_field( esc_sql( $field ) );
+				$table_field = $this->prefix_field( $field );
 
 				if ( empty( $table_field ) ) {
 					throw new Store_Exception( 'query_invalid_field', sprintf( 'Invalid field %s.', esc_html( $field ) ) );
@@ -730,9 +756,9 @@ class Query {
 				$this->query_fields = 'DISTINCT ' . $this->query_fields;
 			}
 		} elseif ( 'all' === $qv['fields'] ) {
-			$this->query_fields = "$table.*";
+			$this->query_fields = $wpdb->prepare( '%i', $table ) . '.*';
 		} else {
-			$this->query_fields = "DISTINCT $table.id";
+			$this->query_fields = "DISTINCT $table_id";
 		}
 	}
 
@@ -781,8 +807,10 @@ class Query {
 				}
 
 				$not_exists[] = $wpdb->prepare(
-					"( meta_key = %s AND meta_value $where )", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-					$meta_field
+					"( %i = %s AND %i $where )", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+					'meta_key',
+					$meta_field,
+					'meta_value'
 				);
 			}
 
@@ -808,12 +836,17 @@ class Query {
 		}
 
 		if ( ! empty( $not_exists ) ) {
+			$table_id      = $wpdb->prepare( '%i.%i', $table, 'id' );
+			$meta_table_id = $wpdb->prepare( '%i.%i', $meta_table, $id_col );
+			$meta_table    = $wpdb->prepare( '%i', $meta_table );
+			$id_col        = $wpdb->prepare( '%i', $id_col );
+
 			if ( 1 === count( $not_exists ) ) {
 				$select             = current( $not_exists );
-				$this->query_where .= " AND $table.id NOT IN ( SELECT DISTINCT $id_col FROM $meta_table WHERE $select )";
+				$this->query_where .= " AND $table_id NOT IN ( SELECT DISTINCT $id_col FROM $meta_table WHERE $select )";
 			} else {
 				$select             = implode( ' OR ', $not_exists );
-				$this->query_where .= " AND NOT EXISTS ( SELECT 1 FROM $meta_table WHERE $meta_table.$id_col = $table.id AND ( $select ) )";
+				$this->query_where .= " AND NOT EXISTS ( SELECT 1 FROM $meta_table WHERE $meta_table_id = $table_id AND ( $select ) )";
 			}
 		}
 
@@ -821,7 +854,7 @@ class Query {
 			return;
 		}
 
-		// Meta query.
+		// WordPress query builders expect raw registered names and own their SQL generation.
 		$meta_query = new \WP_Meta_Query( $meta_query );
 		$meta_type  = $collection->get_meta_type();
 		$table      = $collection->is_cpt() ? $wpdb->posts : $collection->get_db_table_name();
@@ -998,10 +1031,10 @@ class Query {
 		// Include.
 		if ( ! empty( $qv['include'] ) ) {
 			$ids                = implode( ',', wp_parse_id_list( $qv['include'] ) );
-			$this->query_where .= " AND $table.id IN ($ids)";
+			$this->query_where .= " AND {$this->prefix_field( 'id' )} IN ($ids)";
 		} elseif ( ! empty( $qv['exclude'] ) ) {
 			$ids                = implode( ',', wp_parse_id_list( $qv['exclude'] ) );
-			$this->query_where .= " AND $table.id NOT IN ($ids)";
+			$this->query_where .= " AND {$this->prefix_field( 'id' )} NOT IN ($ids)";
 		}
 	}
 
@@ -1185,6 +1218,7 @@ class Query {
 	 * @return string Value to use in the ORDER clause, if `$orderby` is valid.
 	 */
 	protected function parse_orderby( $orderby ) {
+		global $wpdb;
 
 		// Orderby include.
 		if ( 'include' === $orderby && ! empty( $this->query_vars['include'] ) ) {
@@ -1200,7 +1234,7 @@ class Query {
 			// These are generated by prepare_aggregate_query and don't exist in known_fields.
 			// We need to allow any valid SQL identifier that might be an alias.
 			if ( preg_match( '/^[a-zA-Z_][a-zA-Z0-9_]*$/', $orderby ) ) {
-				return esc_sql( $orderby );
+				return $wpdb->prepare( '%i', $orderby );
 			}
 		}
 
@@ -1295,7 +1329,7 @@ class Query {
 	}
 
 	/**
-	 * Prefixes a field name with the table name.
+	 * Validates a registered field and returns its quoted, qualified SQL name.
 	 *
 	 * @param string $field
 	 * @since 1.0.0
@@ -1312,13 +1346,10 @@ class Query {
 			$parts     = explode( $separator, $field );
 
 			if ( 2 === count( $parts ) && ! empty( $this->known_fields['joins'][ $parts[0] ] ) ) {
-				$join_alias = esc_sql( $parts[0] );
-				$join_field = esc_sql( $parts[1] );
-
-				// Ensure the field exists.
-				$join_field = esc_sql( $parts[1] );
+				// Validate the raw registry name, then quote each part separately.
+				// Quoting alias.column as one %i would name a different, literal column.
 				if ( in_array( $parts[1], $this->known_fields['joins'][ $parts[0] ]['main'], true ) || 'id' === strtolower( $field ) ) {
-					return "$join_alias.$join_field";
+					return $wpdb->prepare( '%i.%i', $parts[0], $parts[1] );
 				}
 			}
 		}
@@ -1326,13 +1357,13 @@ class Query {
 		// Main db table field.
 		if ( in_array( $field, $this->known_fields['main'], true ) || 'id' === strtolower( $field ) ) {
 			$table = $collection->get_db_table_name();
-			return "$table.$field";
+			return $wpdb->prepare( '%i.%i', $table, $field );
 		}
 
 		// Posts table fields.
 		if ( in_array( $field, $this->known_fields['post'], true ) ) {
 			$field = $collection->post_map[ $field ];
-			return "$wpdb->posts.$field";
+			return $wpdb->prepare( '%i.%i', $wpdb->posts, $field );
 		}
 
 		// Uknown field.

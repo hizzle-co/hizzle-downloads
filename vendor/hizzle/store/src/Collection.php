@@ -41,6 +41,21 @@ class Collection {
 	protected $singular_name;
 
 	/**
+	 * Normal collection description used when no contextual ability fallback is supplied.
+	 *
+	 * @var string
+	 */
+	public $description = '';
+
+	/**
+	 * Agent guidance grouped by general, read/write, or a specific ability operation.
+	 *
+	 * Each group contains named strings. Specific entries override matching general keys.
+	 * @var array
+	 */
+	public $abilities_important_info = array();
+
+	/**
 	 * Custom meta table.
 	 *
 	 * @var bool
@@ -233,6 +248,67 @@ class Collection {
 		}
 
 		return self::$instances[ $name ];
+	}
+
+	/**
+	 * Resolve an abilities_{operation}_operation_description label, then filter it.
+	 *
+	 * List and aggregate fall back to read; create and update fall back to write.
+	 * A list-specific label never changes individual record or aggregate descriptions.
+	 *
+	 * @param string      $operation List, read, aggregate, tab, field-options, create, update, write, or delete.
+	 * @param string|null $fallback Default text for the particular ability, or the collection description.
+	 * @return string
+	 */
+	public function get_abilities_description( $operation = 'read', $fallback = null ) {
+		$description = $this->get_label( 'abilities_' . $operation . '_operation_description', null );
+		if ( null === $description && in_array( $operation, array( 'create', 'update' ), true ) ) {
+			$description = $this->get_label( 'abilities_write_operation_description', null );
+		}
+		if ( null === $description && in_array( $operation, array( 'list', 'aggregate', 'tab', 'field-options' ), true ) ) {
+			$description = $this->get_label( 'abilities_read_operation_description', null );
+		}
+		if ( null === $description ) {
+			$description = null === $fallback ? $this->description : $fallback;
+		}
+		$info = $this->get_abilities_important_info( $operation );
+		if ( $info ) {
+			$description = trim( $description . ' ' . implode( ' ', $info ) );
+		}
+
+		/**
+		 * Filter the final top-level ability description on every resolution.
+		 *
+		 * @param string     $description Resolved ability description.
+		 * @param string     $operation Ability operation; individual record retrieval uses read.
+		 * @param Collection $collection Collection being described.
+		 */
+		return (string) apply_filters( 'hizzle_store_collection_abilities_description', (string) $description, $operation, $this );
+	}
+
+	/**
+	 * Resolve declarative agent instructions without affecting ordinary REST descriptions.
+	 *
+	 * @param string $operation Ability operation; general returns shared guidance only.
+	 * @param bool   $include_general Whether to include common guidance in the result.
+	 * @return array Named instruction strings.
+	 */
+	public function get_abilities_important_info( $operation = 'general', $include_general = true ) {
+		$config = $this->abilities_important_info;
+		$info   = $include_general ? (array) ( $config['general'] ?? array() ) : array();
+		$group  = null;
+		if ( in_array( $operation, array( 'create', 'update' ), true ) ) {
+			$group = 'write';
+		} elseif ( in_array( $operation, array( 'list', 'aggregate', 'tab', 'field-options' ), true ) ) {
+			$group = 'read';
+		}
+		if ( $group ) {
+			$info = array_merge( $info, (array) ( $config[ $group ] ?? array() ) );
+		}
+		if ( 'general' !== $operation ) {
+			$info = array_merge( $info, (array) ( $config[ $operation ] ?? array() ) );
+		}
+		return array_filter( $info, 'is_string' );
 	}
 
 	/**
