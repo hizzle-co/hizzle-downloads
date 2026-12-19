@@ -57,6 +57,13 @@ class Record {
 	protected $enum_transition = array();
 
 	/**
+	 * Persisted transition batches belonging to active save calls, isolated from later edits.
+	 *
+	 * @var array
+	 */
+	protected $saved_enum_transitions = array();
+
+	/**
 	 * This is false until the object is read from the DB.
 	 *
 	 * @since 1.0.0
@@ -269,6 +276,7 @@ class Record {
 
 		do_action( $this->object_type . '_before_save', $this );
 
+		$this->saved_enum_transitions[] = array();
 		try {
 
 			// Save the data.
@@ -282,6 +290,8 @@ class Record {
 			$this->enum_transitions();
 		} catch ( Store_Exception $e ) {
 			return new \WP_Error( $e->getErrorCode(), $e->getMessage(), $e->getErrorData() );
+		} finally {
+			array_pop( $this->saved_enum_transitions );
 		}
 
 		do_action( $this->object_type . '_after_save', $this );
@@ -295,10 +305,11 @@ class Record {
 	 * @since  1.0.0
 	 */
 	protected function enum_transitions() {
-		$transitions = $this->enum_transition;
+		$index       = count( $this->saved_enum_transitions ) - 1;
+		$transitions = $this->saved_enum_transitions[ $index ];
 
-		// Reset status transition variable.
-		$this->enum_transition = array();
+		// Consume only this save's batch; callbacks may stage edits or perform a nested save.
+		$this->saved_enum_transitions[ $index ] = array();
 
 		if ( is_array( $transitions ) ) {
 			foreach ( array_filter( $transitions ) as $prop => $transition ) {
@@ -325,8 +336,9 @@ class Record {
 
 		// Props that accept multiple values.
 		if ( is_array( $from ) || is_array( $to ) ) {
-			$from    = is_array( $from ) ? $from : array();
-			$to      = is_array( $to ) ? $to : array();
+			// Empty sentinels represent no members; preserve nonempty scalar members in mixed transitions.
+			$from    = '' === $from || null === $from ? array() : (array) $from;
+			$to      = '' === $to || null === $to ? array() : (array) $to;
 			$added   = array_diff( $to, $from );
 			$removed = array_diff( $from, $to );
 
@@ -351,8 +363,8 @@ class Record {
 		// Fire a hook for the enum change.
 		do_action( "{$this->object_type}_{$prop}_set_to_{$to}", $this, $from );
 
-		// Fire another hook.
-		if ( '' !== $transition['from'] && is_string( $transition['from'] ) ) {
+		// Use the normalized boolean value, while keeping scalar initialization distinct from a change.
+		if ( '' !== $from && is_string( $from ) ) {
 			do_action( "{$this->object_type}_{$prop}_changed_{$from}_to_{$to}", $this );
 			do_action( "{$this->object_type}_{$prop}_changed", $this, $from, $to );
 		}
@@ -433,6 +445,21 @@ class Record {
 	public function apply_changes() {
 		$this->data    = array_replace_recursive( $this->data, $this->changes ); // @codingStandardsIgnoreLine
 		$this->changes = array();
+
+		if ( ! empty( $this->saved_enum_transitions ) ) {
+			// Freeze this successful write before created/updated/saved callbacks can edit the record.
+			$index                                  = count( $this->saved_enum_transitions ) - 1;
+			$this->saved_enum_transitions[ $index ] = $this->enum_transition;
+			$this->enum_transition                  = array();
+
+			/**
+			 * Observe persisted transitions without moving the existing change hooks.
+			 *
+			 * @param Record $record Persisted record.
+			 * @param array  $transitions Field transitions committed by this save.
+			 */
+			do_action( $this->object_type . '_transitions_persisted', $this, $this->saved_enum_transitions[ $index ] );
+		}
 	}
 
 	/**
@@ -519,10 +546,14 @@ class Record {
 			// If this is an enum or boolean, record the change.
 			if ( $object->is_boolean() || $object->is_tokens || ! empty( $object->enum ) ) {
 				if ( ! $this->exists() || $value !== $this->data[ $prop ] ) {
+					// New records have no persisted previous value; a schema default is not history.
 					$this->enum_transition[ $prop ] = array(
-						'from' => $this->data[ $prop ],
+						'from' => $this->exists() ? $this->data[ $prop ] : '',
 						'to'   => $value,
 					);
+				} else {
+					// Restoring the persisted value cancels any earlier draft transition.
+					unset( $this->enum_transition[ $prop ] );
 				}
 			}
 		} else {
